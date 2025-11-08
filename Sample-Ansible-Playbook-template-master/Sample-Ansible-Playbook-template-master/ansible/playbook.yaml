@@ -1,0 +1,137 @@
+---
+- name: Fullstack App Deployment on WSL using Minikube
+  hosts: localhost
+  connection: local
+  gather_facts: yes
+
+  vars:
+    k8s_manifest_path: "../k8s/fullstackdeployment.yaml"
+    frontend_service: "frontend"
+    backend_service: "backend"
+    frontend_local_port: 30082
+    backend_local_port: 30083
+
+  tasks:
+
+    # ------------------------------------------------------
+    # System Preparation
+    # ------------------------------------------------------
+    - name: Gather system facts
+      ansible.builtin.setup:
+
+    - name: Ensure Docker service is running
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: yes
+
+    # ------------------------------------------------------
+    # Start Minikube if not already running
+    # ------------------------------------------------------
+    - name: Check if Minikube is running
+      shell: minikube status --output=json | grep -q '"Host": "Running"'
+      register: minikube_status
+      ignore_errors: true
+      args:
+        executable: /bin/bash
+
+    - name: Start Minikube (if not running)
+      when: minikube_status.rc != 0
+      shell: |
+        echo "Starting Minikube with Docker driver..."
+        minikube start --driver=docker --memory=3000 --cpus=2
+      args:
+        executable: /bin/bash
+
+    # ------------------------------------------------------
+    # Apply Kubernetes Manifests
+    # ------------------------------------------------------
+    - name: Copy Kubernetes deployment file
+      ansible.builtin.copy:
+        src: "{{ k8s_manifest_path }}"
+        dest: /tmp/fullstackdeployment.yaml
+        force: yes
+
+    - name: Apply Kubernetes manifests
+      shell: kubectl apply -f /tmp/fullstackdeployment.yaml
+      args:
+        executable: /bin/bash
+
+    # ------------------------------------------------------
+    # Wait for pods to be ready
+    # ------------------------------------------------------
+    - name: Wait for all pods to be ready
+      shell: |
+        not_ready=$(kubectl get pods --no-headers | awk '{print $3}' | grep -vE 'Running|Completed' | wc -l)
+        echo $not_ready
+      register: pod_check
+      until: pod_check.stdout | int == 0
+      retries: 30
+      delay: 10
+      args:
+        executable: /bin/bash
+
+    # ------------------------------------------------------
+    # Get and print service information
+    # ------------------------------------------------------
+    - name: Display all services
+      shell: kubectl get svc
+      register: svc_output
+      args:
+        executable: /bin/bash
+
+    - name: Print Kubernetes service table
+      debug:
+        msg: "{{ svc_output.stdout }}"
+
+    # ------------------------------------------------------
+    # Dynamic NodePort Discovery
+    # ------------------------------------------------------
+    - name: Get frontend NodePort
+      shell: kubectl get svc {{ frontend_service }} -o jsonpath='{.spec.ports[0].nodePort}'
+      register: frontend_nodeport
+      args:
+        executable: /bin/bash
+
+    - name: Get backend NodePort
+      shell: kubectl get svc {{ backend_service }} -o jsonpath='{.spec.ports[0].nodePort}'
+      register: backend_nodeport
+      args:
+        executable: /bin/bash
+
+    # ------------------------------------------------------
+    # Port Forwarding Setup
+    # ------------------------------------------------------
+    - name: Kill existing port-forward for frontend
+      shell: pkill -f "kubectl port-forward svc/{{ frontend_service }}" || true
+      ignore_errors: true
+      args:
+        executable: /bin/bash
+
+    - name: Kill existing port-forward for backend
+      shell: pkill -f "kubectl port-forward svc/{{ backend_service }}" || true
+      ignore_errors: true
+      args:
+        executable: /bin/bash
+
+    - name: Forward frontend port in background
+      shell: |
+        nohup kubectl port-forward svc/{{ frontend_service }} {{ frontend_local_port }}:{{ frontend_nodeport.stdout }} >/dev/null 2>&1 &
+      args:
+        executable: /bin/bash
+
+    - name: Forward backend port in background
+      shell: |
+        nohup kubectl port-forward svc/{{ backend_service }} {{ backend_local_port }}:{{ backend_nodeport.stdout }} >/dev/null 2>&1 &
+      args:
+        executable: /bin/bash
+
+    # ------------------------------------------------------
+    # Output Service URLs
+    # ------------------------------------------------------
+    - name: Display access URLs
+      debug:
+        msg:
+          - "✅ Frontend available at: http://localhost:{{ frontend_local_port }}/"
+          - "✅ Backend available at:  http://localhost:{{ backend_local_port }}/"
+          - "💡 You can check Minikube IP using: minikube ip"
